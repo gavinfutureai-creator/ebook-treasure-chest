@@ -1,0 +1,121 @@
+# ebook-treasure-chest
+
+城通网盘（ctfile）电子书批量下载工具。
+
+## 功能特性
+
+- **三层流水线**：解析 md 文件 → 获取 CDN 直链 → 并发下载
+- **双模式 CDN 获取**：API 模式（httpx，推荐）+ Playwright 浏览器备选
+- **断点续传**：支持 Range header 断点续传，失败自动重试
+- **SQLite 状态机**：`pending → cdn_acquired → downloading → completed / failed`
+- **并发控制**：`asyncio.Semaphore` 限制并发数 ≤5（可配置）
+
+## 目录结构
+
+```
+ebook-treasure-chest/
+├── src/
+│   ├── __init__.py
+│   ├── api_client.py     # httpx → z701.com → webapi.ctfile.com CDN 获取
+│   ├── fetcher.py        # Playwright 备选（API 失效时启用）
+│   ├── downloader.py     # asyncio + httpx 并发下载，断点续传
+│   ├── queue_manager.py  # 生产者-消费者队列编排
+│   ├── database.py       # SQLite 状态管理
+│   ├── parser.py         # 解析 md/ 目录下 .md 文件
+│   └── cli.py            # CLI 入口
+├── data/     # SQLite 数据库
+├── logs/     # 日志（预留）
+├── downloads/ # 下载文件输出目录
+├── md/        # 克隆的 GitHub md/ 目录放这里
+├── requirements.txt
+└── README.md
+```
+
+## 快速开始
+
+### 1. 安装依赖
+
+```bash
+pip install -r requirements.txt
+playwright install chromium   # 仅 Playwright 备选模式需要
+```
+
+### 2. 初始化数据库
+
+```bash
+python -m src.cli init
+```
+
+### 3. 克隆 md 文件仓库
+
+```bash
+git clone https://github.com/<user>/ebook-treasure-chest.git \
+  --depth 1 --filter=blob:none --sparse \
+  ebook-treasure-chest-repo
+cd ebook-treasure-chest-repo
+git sparse-checkout set md
+```
+
+将 `md/` 目录软链接或复制到项目目录：
+
+```bash
+ln -s /path/to/ebook-treasure-chest-repo/md ./md
+```
+
+### 4. 预览解析结果（可选）
+
+```bash
+python -m src.cli parse ./md -c 文学 -n 10
+```
+
+### 5. 运行完整流水线
+
+```bash
+python -m src.cli run \
+  --md-dir ./md \
+  --dest-dir ./downloads \
+  --category 文学 \
+  --workers 5 \
+  --retry 3
+```
+
+### 6. 其他命令
+
+```bash
+# 查看状态
+python -m src.cli status
+
+# 重试失败任务
+python -m src.cli retry
+
+# 全部重置
+python -m src.cli reset
+```
+
+## CLI 参数
+
+| 参数 | 说明 | 默认值 |
+|------|------|--------|
+| `--md-dir` | md 文件目录 | `md` |
+| `--dest-dir` | 下载输出目录 | `downloads` |
+| `--category` | 指定分类（子目录名） | 全部 |
+| `--workers` | 并发数 | `5` |
+| `--retry` | 失败重试次数 | `3` |
+| `--use-browser` | 使用 Playwright 代替 API | `False` |
+| `-v` | 开启 DEBUG 日志 | `False` |
+
+## 数据库状态说明
+
+```
+pending       → 等待获取 CDN 链接
+cdn_acquired → CDN 链接已就绪，等待下载
+downloading   → 下载中
+completed     → 下载完成
+failed        → 失败（已超过重试上限）
+```
+
+## 注意事项
+
+- CDN 链接含时间戳参数，会过期失效；建议获取后尽快下载
+- 城通网盘普通用户需等待 5 分钟倒计时，CDN 才生效
+- 请勿设置过高并发（>10），可能被限流封禁
