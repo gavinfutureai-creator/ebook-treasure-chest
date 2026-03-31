@@ -3,7 +3,7 @@
 import argparse
 
 # ── command implementations (moved to their home modules) ───────────────────────
-from .database import cmd_init, cmd_status, cmd_retry, cmd_reset
+from .database import cmd_init, cmd_status, cmd_retry, cmd_reset, cmd_fix_stale
 from .parser   import cmd_parse
 from .pipeline import cmd_run
 
@@ -17,6 +17,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     root.add_argument("-v", "--verbose", action="store_true",
                       help="Enable verbose (DEBUG) logging")
+    root.add_argument(
+        "--config",
+        help="Path to config.yaml (default: project root config.yaml)",
+    )
     sub = root.add_subparsers(dest="command", required=True)
 
     # parse
@@ -38,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
     # run
     p = sub.add_parser("run", help="Run the full pipeline (parse → CDN → download)")
     p.add_argument("-d", "--md-dir", default="md",
-                   help="Directory with .md files (default: md)")
+                   help="Download destination (default: md)")
     p.add_argument("-o", "--dest-dir", default="downloads",
                    help="Download destination (default: downloads)")
     p.add_argument("-c", "--category",
@@ -59,13 +63,25 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("reset", help="Reset all tasks to pending (full restart)")
     p.set_defaults(func=cmd_reset)
 
+    # fix-stale
+    p = sub.add_parser(
+        "fix-stale",
+        help="Reset orphaned 'downloading' tasks to pending (use after crash/kill)",
+    )
+    p.set_defaults(func=cmd_fix_stale)
+
     return root
 
 
 def main():
-    from .config import setup_logging
+    from .config import setup_logging, load_config
     parser = build_parser()
     args = parser.parse_args()
+
+    # Load config from custom path if provided
+    if getattr(args, "config", None):
+        load_config(args.config)
+
     setup_logging(args.verbose)
     args.func(args)
 

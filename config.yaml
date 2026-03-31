@@ -1,0 +1,39 @@
+# ── 下载设置 ──────────────────────────────────────────────
+download:
+  concurrency: 2
+  chunk_size: 65536
+  timeout: 300
+  max_retries: 3
+  dest_dir: downloads
+
+# ── 电子书提取 ────────────────────────────────────────────
+ebook:
+  format_priority:
+    - epub
+    - mobi
+    - azw3
+    - pdf
+  default_category: 未分类
+
+# ── CDN / API ─────────────────────────────────────────────
+cdn:
+  api_timeout: 30
+  browser_timeout_ms: 60000
+  browser_wait_seconds: 22
+
+# ── 智能延迟 ──────────────────────────────────────────────
+delay:
+  enabled: true
+  min_seconds: 3.0
+  max_seconds: 8.0
+
+# ── 指数退避重试 ──────────────────────────────────────────
+retry:
+  base_delay: 5.0
+  max_delay: 120.0
+  multiplier: 2.0
+  jitter: true
+
+# ── 数据库 ────────────────────────────────────────────────
+database:
+  path: data/ebook.db

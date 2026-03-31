@@ -42,7 +42,7 @@ def init_db():
                 book_title      TEXT NOT NULL,
                 author          TEXT,
                 category        TEXT,
-                ctfile_url      TEXT NOT NULL,
+                ctfile_url      TEXT NOT NULL UNIQUE,
                 format          TEXT NOT NULL DEFAULT 'epub',
                 status          TEXT NOT NULL DEFAULT 'pending',
                 cdn_url         TEXT,
@@ -53,8 +53,7 @@ def init_db():
                 error_msg       TEXT,
                 created_at      TEXT NOT NULL,
                 updated_at      TEXT NOT NULL,
-                completed_at    TEXT,
-                UNIQUE(ctfile_url, format)
+                completed_at    TEXT
             )
         """)
         conn.execute("""
@@ -63,12 +62,45 @@ def init_db():
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_category ON tasks(category)
         """)
-        # Migration: convert old cdn_acquired → pending (new pipeline re-acquires CDN inline)
+        # Migration: convert old cdn_acquired → pending
         conn.execute("""
             UPDATE tasks SET status='pending', cdn_url=NULL
              WHERE status='cdn_acquired'
         """)
+        # Migration: drop old composite unique index if present
+        try:
+            conn.execute("DROP INDEX IF EXISTS sqlite_autoindex_tasks_1")
+        except Exception:
+            pass
         conn.commit()
+    finally:
+        conn.close()
+    # 重置上次进程崩溃/kill 遗留的孤儿 downloading 任务
+    reset_stale_downloading()
+
+
+
+def reset_stale_downloading():
+    """
+    把上次进程未正常退出遗留的 downloading 任务归还为 pending。
+    同时清掉 cdn_url（CDN 链接有时效，过期后会 403），确保重试时重新获取。
+    """
+    import logging
+    logger = logging.getLogger(__name__)
+    conn = get_conn()
+    try:
+        cur = conn.execute("""
+            UPDATE tasks
+               SET status='pending', cdn_url=NULL, updated_at=datetime('now')
+             WHERE status='downloading'
+        """)
+        conn.commit()
+        if cur.rowcount:
+            logger.warning(
+                "reset_stale_downloading: %d orphaned 'downloading' task(s) "
+                "reset to pending (cdn_url cleared).",
+                cur.rowcount,
+            )
     finally:
         conn.close()
 
@@ -86,8 +118,8 @@ def upsert_task(conn: sqlite3.Connection, book_title: str,
     """Insert or update a task. Existing completed/skipped tasks are NOT re-processed."""
     now = datetime.now().isoformat()
     cur = conn.execute(
-        "SELECT id, status FROM tasks WHERE ctfile_url=? AND format=?",
-        (ctfile_url, format)
+        "SELECT id, status FROM tasks WHERE ctfile_url=?",
+        (ctfile_url,)
     )
     row = cur.fetchone()
     if row:
@@ -203,9 +235,10 @@ def update_failed(conn: sqlite3.Connection, task_id: int, error_msg: str):
         _log_state_change(task_id, row["status"], "failed",
                           f"retries exhausted ({new_count}): {error_msg}")
     else:
-        # Back to pending for retry
+        # Back to pending for retry; clear cdn_url so we re-fetch a fresh one
+        # (CDN URLs are time-limited and may 403 if reused after expiry)
         conn.execute(
-            "UPDATE tasks SET status='pending', updated_at=? WHERE id=?",
+            "UPDATE tasks SET status='pending', cdn_url=NULL, updated_at=? WHERE id=?",
             (now, task_id)
         )
         conn.commit()
@@ -307,3 +340,21 @@ def cmd_reset(_args):
     conn.commit()
     print(f"Reset {cur.rowcount} task(s) to pending.")
     conn.close()
+
+
+def cmd_fix_stale(_args):
+    """Reset orphaned 'downloading' tasks to pending (use after crash/kill)."""
+    init_db()
+    conn = get_conn()
+    cur = conn.execute("SELECT COUNT(*) as cnt FROM tasks WHERE status='downloading'")
+    stale = cur.fetchone()["cnt"]
+    if stale == 0:
+        print("No stale 'downloading' tasks found.")
+    else:
+        reset_stale_downloading()
+        print(f"Reset {stale} stale 'downloading' task(s) to pending (cdn_url cleared).")
+    s = stats(conn)
+    conn.close()
+    print("\n=== current status ===")
+    for k, v in s.items():
+        print(f"  {k}: {v}")

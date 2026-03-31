@@ -3,7 +3,7 @@
 Public API:
   fetch_cdn_url(url, use_browser=False)           → str  (sync)
   fetch_cdn_url_async(url, use_browser=True)       → str  (async, always browser)
-  fetch_cdn_url_with_retry(url, retries=3)         → str  (sync, with retry)
+  fetch_cdn_url_with_retry(url, retries=3)         → str  (sync, with exponential backoff)
   fetch_cdn_url_via_browser(url)                   → str  (browser, correct API flow)
 
 CDN resolution flow (ctfile):
@@ -15,12 +15,21 @@ CDN resolution flow (ctfile):
      → {code:200, downurl:"https://..."}
   4. Codes 216/217/218/219 → PermissionError (do-not-retry)
 """
+import logging
 import random
 import re
 import time
 from typing import Optional
 
 import httpx
+
+from .config import (
+    API_TIMEOUT,
+    BROWSER_TIMEOUT_MS,
+    RETRY_BASE, RETRY_MAX, RETRY_MULT, RETRY_JITTER,
+)
+
+log = logging.getLogger(__name__)
 
 # ── constants ─────────────────────────────────────────────────────────────────
 _API_BASE = "https://webapi.ctfile.com"
@@ -30,6 +39,9 @@ _USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
 ]
+
+# Permanent error codes — never retry
+_PERMANENT_CODES = frozenset([216, 217, 218, 219])
 
 
 def _random_headers(referer: str = "") -> dict:
@@ -41,6 +53,30 @@ def _random_headers(referer: str = "") -> dict:
     if referer:
         h["Referer"] = referer
     return h
+
+
+# ── exponential backoff helpers ────────────────────────────────────────────────
+
+def _calc_delay(attempt: int) -> float:
+    """Compute exponential backoff delay with optional jitter."""
+    delay = RETRY_BASE * (RETRY_MULT ** (attempt - 1))
+    delay = min(delay, RETRY_MAX)
+    if RETRY_JITTER:
+        delay = random.uniform(delay * 0.5, delay)
+    return delay
+
+
+def _is_permanent_error(exc: Exception) -> bool:
+    """Return True if exc is a permanent (non-retryable) error."""
+    if isinstance(exc, PermissionError):
+        return True
+    # RuntimeError with permanent ctfile codes encoded in message
+    if isinstance(exc, RuntimeError):
+        msg = str(exc)
+        for code in _PERMANENT_CODES:
+            if f"error {code}" in msg or f"error code {code}" in msg:
+                return True
+    return False
 
 
 # ── URL parsing ────────────────────────────────────────────────────────────────
@@ -66,11 +102,11 @@ def _parse_ctfile_url(url: str) -> dict:
     }
 
 
-# ── Error classification ───────────────────────────────────────────────────────
+# ── Error classification ────────────────────────────────────────────────────────
 
 def _classify_api_code(code: int) -> str:
     """Map API response codes to retry category."""
-    if code in (216, 217, 218, 219):
+    if code in _PERMANENT_CODES:
         return "failed"      # permanent — do not retry
     if code in (220, 221, 222):
         return "wait"        # needs longer wait
@@ -79,7 +115,7 @@ def _classify_api_code(code: int) -> str:
 
 # ── Strategy 1: pure httpx (no browser) ───────────────────────────────────────
 
-def fetch_cdn_url_sync(ctfile_url: str, timeout: float = 30.0) -> str:
+def fetch_cdn_url_sync(ctfile_url: str, timeout: float = None) -> str:
     """
     Two-step httpx flow (no Playwright):
 
@@ -91,6 +127,8 @@ def fetch_cdn_url_sync(ctfile_url: str, timeout: float = 30.0) -> str:
 
     Codes 216-219 raise PermissionError (permanent failure).
     """
+    if timeout is None:
+        timeout = API_TIMEOUT
     parsed = _parse_ctfile_url(ctfile_url)
     uid      = parsed["uid"]
     fid      = parsed["fid"]
@@ -169,7 +207,7 @@ def fetch_cdn_url_sync(ctfile_url: str, timeout: float = 30.0) -> str:
 
 def fetch_cdn_url_via_browser(ctfile_url: str,
                                headless: bool = True,
-                               timeout_ms: int = 60000) -> str:
+                               timeout_ms: int = None) -> str:
     """
     Two-step AJAX flow via Playwright (handles passcode-protected URLs):
 
@@ -178,6 +216,8 @@ def fetch_cdn_url_via_browser(ctfile_url: str,
     """
     from playwright.sync_api import sync_playwright
 
+    if timeout_ms is None:
+        timeout_ms = BROWSER_TIMEOUT_MS
     parsed   = _parse_ctfile_url(ctfile_url)
     uid      = parsed["uid"]
     fid      = parsed["fid"]
@@ -276,10 +316,12 @@ def fetch_cdn_url_via_browser(ctfile_url: str,
 
 async def fetch_cdn_url_via_browser_async(ctfile_url: str,
                                           headless: bool = True,
-                                          timeout_ms: int = 60000) -> str:
+                                          timeout_ms: int = None) -> str:
     """Async version of fetch_cdn_url_via_browser."""
     from playwright.async_api import async_playwright
-    import asyncio
+
+    if timeout_ms is None:
+        timeout_ms = BROWSER_TIMEOUT_MS
 
     parsed   = _parse_ctfile_url(ctfile_url)
     uid      = parsed["uid"]
@@ -377,35 +419,41 @@ async def fetch_cdn_url_via_browser_async(ctfile_url: str,
 
 def fetch_cdn_url(ctfile_url: str,
                   use_browser: bool = False,
-                  timeout: float = 30.0) -> str:
+                  timeout: float = None) -> str:
     """Synchronous entry point."""
     if use_browser:
-        return fetch_cdn_url_via_browser(ctfile_url, headless=True, timeout_ms=60000)
-    return fetch_cdn_url_sync(ctfile_url, timeout=timeout)
+        return fetch_cdn_url_via_browser(ctfile_url, headless=True, timeout_ms=BROWSER_TIMEOUT_MS)
+    return fetch_cdn_url_sync(ctfile_url, timeout=timeout or API_TIMEOUT)
 
 
 async def fetch_cdn_url_async(ctfile_url: str,
                                wait_seconds: int = 22) -> str:
     """Async entry point — always uses Playwright."""
     return await fetch_cdn_url_via_browser_async(
-        ctfile_url, headless=True, timeout_ms=60000,
+        ctfile_url, headless=True, timeout_ms=BROWSER_TIMEOUT_MS,
     )
 
 
 def fetch_cdn_url_with_retry(ctfile_url: str,
                               retries: int = 3,
-                              delay: float = 5.0,
                               use_browser: bool = False) -> str:
-    """Retry wrapper — skips retry for codes 216-219 (PermissionError)."""
-    for attempt in range(1, retries + 1):
+    """
+    Retry wrapper with exponential backoff.
+    Skips retry for permanent errors (PermissionError / codes 216-219).
+    """
+    attempt = 0
+    last_exc = None
+    while True:
+        attempt += 1
         try:
             return fetch_cdn_url(ctfile_url, use_browser=use_browser)
-        except PermissionError:
-            raise   # permanent failure — do not retry
         except Exception as exc:
-            if attempt == retries:
+            if _is_permanent_error(exc) or attempt >= retries:
                 raise
-            print(f"[cdn_resolver] attempt {attempt}/{retries} failed for "
-                  f"{ctfile_url}: {exc}. Retrying in {delay}s …")
-            time.sleep(delay)
+            wait = _calc_delay(attempt)
+            log.warning(
+                "[cdn_resolver] attempt %d/%d failed for %s: %s. Retrying in %.1fs …",
+                attempt, retries, ctfile_url, exc, wait,
+            )
+            time.sleep(wait)
     raise RuntimeError("unreachable")

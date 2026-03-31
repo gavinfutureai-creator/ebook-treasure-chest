@@ -92,6 +92,36 @@ python -m src.cli retry
 python -m src.cli reset
 ```
 
+## 常见操作场景 (恢复与重试)
+
+### 场景 A：当前下载正在跑，不想中断，但有部分任务失败
+等待当前运行的任务跑完，然后：
+1. 重置所有 `failed` 任务（会清掉过期的 CDN 链接，强制重新获取新链接）：
+   ```bash
+   python main.py retry
+   ```
+2. 提高重试次数重跑（`.tmp_zips` 目录中的文件会自动断点续传，不会从头重复下载）：
+   ```bash
+   python main.py run -d md_temp/md -w 2 -r 15
+   ```
+
+### 场景 B：进程被 Kill 或崩溃后重启
+进程异常退出会导致部分任务卡在 `downloading` 状态，重启后需要先清理这些孤儿任务：
+1. 修复卡在 `downloading` 状态的孤儿任务（重置为 `pending` 并清空过期链接）：
+   ```bash
+   python main.py fix-stale
+   ```
+2. 重置其他 `failed` 任务：
+   ```bash
+   python main.py retry
+   ```
+3. 重新运行下载：
+   ```bash
+   python main.py run -d md_temp/md -w 2 -r 15
+   ```
+
+> **提示**：每轮跑完后可以使用 `python main.py status` 检查数量。如果还有 `failed`，可以继续 `retry` + 重跑。千万**不要删除** `downloads/.tmp_zips/` 目录中的未完成文件，断点续传机制会智能复用已下载的字节。
+
 ## CLI 参数
 
 | 参数 | 说明 | 默认值 |
