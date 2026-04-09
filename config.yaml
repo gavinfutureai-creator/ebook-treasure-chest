@@ -1,6 +1,6 @@
 # ── 下载设置 ──────────────────────────────────────────────
 download:
-  concurrency: 2
+  concurrency: 5
   chunk_size: 65536
   timeout: 300
   max_retries: 3

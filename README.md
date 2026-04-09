@@ -98,29 +98,64 @@ python -m src.cli reset
 等待当前运行的任务跑完，然后：
 1. 重置所有 `failed` 任务（会清掉过期的 CDN 链接，强制重新获取新链接）：
    ```bash
-   python main.py retry
+   python -m src.cli retry
    ```
 2. 提高重试次数重跑（`.tmp_zips` 目录中的文件会自动断点续传，不会从头重复下载）：
    ```bash
-   python main.py run -d md_temp/md -w 2 -r 15
+   python -m src.cli run -d md_temp/md -o downloads -w 2 -r 15
    ```
 
 ### 场景 B：进程被 Kill 或崩溃后重启
 进程异常退出会导致部分任务卡在 `downloading` 状态，重启后需要先清理这些孤儿任务：
 1. 修复卡在 `downloading` 状态的孤儿任务（重置为 `pending` 并清空过期链接）：
    ```bash
-   python main.py fix-stale
+   python -m src.cli fix-stale
    ```
 2. 重置其他 `failed` 任务：
    ```bash
-   python main.py retry
+   python -m src.cli retry
    ```
 3. 重新运行下载：
    ```bash
-   python main.py run -d md_temp/md -w 2 -r 15
+   python -m src.cli run -d md_temp/md -o downloads -w 2 -r 15
    ```
 
-> **提示**：每轮跑完后可以使用 `python main.py status` 检查数量。如果还有 `failed`，可以继续 `retry` + 重跑。千万**不要删除** `downloads/.tmp_zips/` 目录中的未完成文件，断点续传机制会智能复用已下载的字节。
+### 场景 C：系统重启后无人值守循环补齐（推荐）
+
+系统重启或长时间中断后，用以下脚本可自动处理孤儿任务、failed 重试、并循环下载直到指定分类全部完成：
+
+```bash
+cd /path/to/ebook-treasure-chest && while true; do
+  python -m src.cli fix-stale          # 清理孤儿 downloading 任务 → pending
+  python -m src.cli retry              # 把 failed 重新入队 → pending
+  python -m src.cli run \
+    -d md_temp/md \
+    -o downloads \
+    -c 文学 \
+    -w 2 \
+    -r 15
+  left=$(sqlite3 data/ebook.db \
+    "SELECT COUNT(*) FROM tasks WHERE category='文学' AND status IN ('pending','downloading','failed');")
+  done_cnt=$(sqlite3 data/ebook.db \
+    "SELECT COUNT(*) FROM tasks WHERE category='文学' AND status='completed';")
+  total_cnt=$(sqlite3 data/ebook.db \
+    "SELECT COUNT(*) FROM tasks WHERE category='文学';")
+  echo "文学进度: completed=${done_cnt}, total=${total_cnt}, left=${left}"
+  if [ "$left" -eq 0 ]; then
+    echo "文学分类全部补齐完成。"
+    break
+  fi
+done
+```
+
+**参数说明：**
+- `-c 文学`：只处理「文学」分类，换成其他分类名即可
+- `-w 2`：2 个并发 worker（网络一般时推荐，防限流）
+- `-r 15`：每个文件最多 retry 15 次
+- 每轮 `run` 结束后自动判断剩余量，为 0 则退出
+- `retry` 命令目前为全局重置（不限分类），若同时跑多个分类请注意
+
+> **提示**：每轮跑完后可以使用 `python -m src.cli status` 检查数量。如果还有 `failed`，可以继续 `retry` + 重跑。千万**不要删除** `downloads/.tmp_zips/` 目录中的未完成文件，断点续传机制会智能复用已下载的字节。
 
 ## CLI 参数
 
